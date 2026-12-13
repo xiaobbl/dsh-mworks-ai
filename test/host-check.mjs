@@ -130,20 +130,6 @@ const skillsService = {
   },
 }
 
-// The Host's connection service: the authoritative access check for a route.
-// `rejection` is mutable so the tests can drive 401, 403 and "allowed". It also
-// mimics the Host's own cross-site fence, because a real `connection` would
-// refuse that before any plugin route sees the request.
-let rejection = undefined
-const connectionSeen = []
-const connectionService = {
-  requestRejection(request) {
-    connectionSeen.push(request)
-    if (rejection !== undefined) return rejection
-    return request.headers?.['sec-fetch-site'] === 'cross-site' ? 403 : undefined
-  },
-}
-
 const ctx = {
   logger: {
     info: (m) => logs.info.push(m),
@@ -153,7 +139,6 @@ const ctx = {
   get: (name) => {
     if (name === 'mcpManager') return manager
     if (name === 'skills') return skillsService
-    if (name === 'connection') return connectionService
     return undefined
   },
   effect(fn) {
@@ -277,9 +262,21 @@ for (const name of ['mworks_environment', 'mworks_mcp_status', 'mworks_mcp_resta
   check(tools.has(name), `tool ${name} was not registered`)
 }
 const restartTool = tools.get('mworks_mcp_restart')
+for (const name of ['mworks_environment', 'mworks_mcp_status', 'mworks_mcp_restart']) {
+  check(tools.get(name)?.parameters?.type === 'object', `${name} parameters are not a JSON Schema object`)
+}
 check(
-  JSON.stringify(restartTool?.parameters?.server?.enum) === JSON.stringify(['mworks_syslab', 'mworks_sysplorer']),
+  JSON.stringify(restartTool?.parameters?.properties?.server?.enum) === JSON.stringify(['mworks_syslab', 'mworks_sysplorer']),
   'restart tool does not constrain the server name',
+)
+check(
+  JSON.stringify(restartTool?.parameters?.required) === JSON.stringify(['server']),
+  'restart tool does not require the server property',
+)
+check(
+  restartTool?.parameters?.additionalProperties === false
+    && !Object.hasOwn(restartTool?.parameters?.properties?.server ?? {}, 'required'),
+  'restart tool parameters still use the tool-definition DSL instead of raw JSON Schema',
 )
 
 // ---- prompt section
@@ -406,92 +403,21 @@ function makeRequest({ method = 'GET', headers = {}, body, omitJsonContentType =
   check(response.state.status === 405, `environment route accepted DELETE (${response.state.status})`)
 }
 
-// cross-site refused
+// admission is declared to the Host, not re-implemented here
 {
-  const response = makeResponse()
-  await routes.get('/api/dsh-mworks-ai/environment').handler(
-    makeRequest({ headers: { 'sec-fetch-site': 'cross-site' } }),
-    response,
-  )
-  check(response.state.status === 403, `cross-site read was not refused (${response.state.status})`)
-}
-
-// ---- the Host's own access check is honoured on both routes
-{
-  // Every route must ask the connection service first.
-  connectionSeen.length = 0
-  const use = async (path, request) => {
-    const response = makeResponse()
-    await routes.get(path).handler(request, response)
-    return response.state.status
+  for (const path of ['/api/dsh-mworks-ai/environment', '/api/dsh-mworks-ai/restart']) {
+    check(routes.get(path)?.auth === 'required', `${path} does not require Host authentication`)
   }
-
-  rejection = 401
-  check(await use('/api/dsh-mworks-ai/environment', makeRequest()) === 401, 'a 401 from the connection service was not propagated')
-  const beforeRestart = restarted.length
-  check(
-    await use('/api/dsh-mworks-ai/restart', makeRequest({ method: 'POST', body: { server: 'mworks_sysplorer' } })) === 401,
-    'the restart route ignored a 401 from the connection service',
-  )
-  check(restarted.length === beforeRestart, 'a rejected request still reached the MCP manager')
-
-  rejection = 403
-  check(await use('/api/dsh-mworks-ai/environment', makeRequest()) === 403, 'a 403 from the connection service was not propagated')
-  check(
-    await use('/api/dsh-mworks-ai/restart', makeRequest({ method: 'POST', body: { server: 'mworks_sysplorer' } })) === 403,
-    'the restart route ignored a 403 from the connection service',
-  )
-
-  rejection = undefined
-  check(await use('/api/dsh-mworks-ai/environment', makeRequest()) === 200, 'an allowed request was refused')
-  check(connectionSeen.length >= 5, `the connection service was consulted ${connectionSeen.length} times for 5 requests`)
-}
-
-// a guard that throws must refuse rather than fall through
-{
-  const response = makeResponse()
-  const throwing = { requestRejection() { throw new Error('boom') } }
-  const saved = connectionService.requestRejection
-  connectionService.requestRejection = throwing.requestRejection
-  const originalGet = ctx.get
-  ctx.get = (name) => (name === 'connection' ? connectionService : originalGet(name))
-  await routes.get('/api/dsh-mworks-ai/environment').handler(makeRequest(), response)
-  connectionService.requestRejection = saved
-  ctx.get = originalGet
-  check(response.state.status === 403, `a throwing guard produced ${response.state.status}, expected 403`)
-}
-
-// ---- the Host's verdict is final: this plugin does not second-guess it
-// A deployment that trusts a non-loopback authority (trustedHosts behind a
-// proxy rewriting Host) produces exactly this shape: the Host allows it, while
-// a local Origin/Host comparison would disagree. Only the Host may decide.
-{
-  rejection = undefined
-  const response = makeResponse()
+  // WebServer applies the Host fence and the browser credential before a
+  // handler runs. The handler deliberately does not second-guess that verdict,
+  // so an authority the Host admitted reaches it even when a local Origin/Host
+  // comparison would disagree (trustedHosts behind a proxy rewriting Host).
+  const approved = makeResponse()
   await routes.get('/api/dsh-mworks-ai/environment').handler(
     makeRequest({ headers: { origin: 'https://harness.internal', host: 'harness.internal:8443' } }),
-    response,
+    approved,
   )
-  check(
-    response.state.status === 200,
-    `a Host-approved request was rejected locally (${response.state.status})`,
-  )
-}
-
-// ---- without the connection service the local fallback still guards
-{
-  const originalGet = ctx.get
-  ctx.get = (name) => (name === 'connection' ? undefined : originalGet(name))
-  const allowed = makeResponse()
-  await routes.get('/api/dsh-mworks-ai/environment').handler(makeRequest(), allowed)
-  const crossSite = makeResponse()
-  await routes.get('/api/dsh-mworks-ai/environment').handler(
-    makeRequest({ headers: { 'sec-fetch-site': 'cross-site' } }),
-    crossSite,
-  )
-  ctx.get = originalGet
-  check(allowed.state.status === 200, `the fallback refused a same-origin request (${allowed.state.status})`)
-  check(crossSite.state.status === 403, `the fallback admitted a cross-site request (${crossSite.state.status})`)
+  check(approved.state.status === 200, `the route rejected a Host-approved authority locally (${approved.state.status})`)
 }
 
 // a cross-site "simple request" cannot post a restart
@@ -736,7 +662,7 @@ console.log('  MCP servers :', summary.servers.join(', '))
 console.log('  tools       :', summary.tools.join(', '))
 console.log('  routes      :', summary.routes.join(', '))
 console.log('  status      : connected / reconnecting mapped, unmanaged handled')
-console.log('  guard       : 405 on wrong method, 403 cross-site, 400 unknown server')
+console.log('  admission   : Host auth required, 405 on wrong method, 415 non-JSON, 400 unknown server')
 console.log('  paths       : resolved from the fixture, no machine path in lib/index.js')
 console.log('  skills      : contributed regardless of other providers, released when deleted')
 console.log('  disposal    : registrations and tools released')

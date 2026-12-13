@@ -22,15 +22,15 @@ The package declares `dsh.bundle.patch` (`cordis.patch.yml`) and `dsh.client`, s
 
 ## The two HTTP routes
 
-The section reads `GET /api/dsh-mworks-ai/environment`; its **Reconnect** control posts to `POST /api/dsh-mworks-ai/restart`. Both are gated the way the Host's own routes are:
+The section reads `GET /api/dsh-mworks-ai/environment`; its **Reconnect** control posts to `POST /api/dsh-mworks-ai/restart`. Both are registered with `auth: 'required'`, so **the Host decides who may call them** before the handler runs:
 
 | Layer | What it stops |
 |---|---|
-| `ctx.connection.requestRejection(request)` | The Host's access check: a `Host` fence (loopback, the bind address or `trustedHosts`) that a rebinding page cannot forge, the cross-site and `Origin` fences, and the browser login cookie. Its `401`/`403` is written as-is, and its verdict is **final** — this plugin does not add a second opinion when the service is mounted, because it cannot see the deployment's `trustedHosts`. |
-| Local same-origin test | Fallback for a profile that mounts no `connection` service. On its own it cannot see a bare browser read over plain HTTP, so it is never the only defence. |
-| `application/json` required on `/restart` | A cross-site "simple request" can carry `text/plain` without a CORS preflight; anything else is `415` before the body is parsed. |
+| Host admission (`auth: 'required'`) | WebServer's `webserver/authorize` fence: the `Host` check (loopback, the bind address or `trustedHosts`) that defeats DNS rebinding, the cross-site and `Origin` fences, and the browser credential. The plugin never re-checks that verdict — it cannot see the deployment's `trustedHosts`, so a proxy that rewrites `Host` keeps working. |
+| `application/json` required on `/restart` | The body shape: anything but JSON is `415` before the body is parsed, so a `text/plain` "simple request" never reaches the MCP manager. |
+| Server allowlist on `/restart` | Only `mworks_syslab` and `mworks_sysplorer` are accepted; anything else is `400`. |
 
-A guard that throws refuses rather than falling through.
+A request without the browser credential is refused by the Host (`401`), or with `503` when the profile mounts no authentication provider; the route handlers are never reached.
 
 ## Why the MCP servers are owned by the MCP manager
 
@@ -45,7 +45,7 @@ Both matter because of a failure mode that otherwise stays invisible: when Syspl
 
 The MWORKS skills are **registered by this plugin from the copies inside the MWORKS installation** (`<Sysplorer>/Tools/sysplorer_mcp/resources/modeling_skills` and `<Syslab>/Tools/syslab-skills`), the same way a skill bundle registers its own `skills/` directory. Nothing else has to be installed for them to load.
 
-- **No dependency on any other component.** The plugin does not defer to another provider, and it does not need one to be present. The MWORKS installers also copy those bundles into an AI client's folder (`%USERPROFILE%\.config\opencode\skills` for OpenCode), and no DeepSeek Harness provider scans that path on its own — so relying on such a copy would make the skills appear or disappear with an unrelated plugin. Registering our own copies makes the outcome the same in every profile: the registry resolves duplicate names by rank, so the installation's copy is the one that wins.
+- **No dependency on any other component.** The plugin does not defer to another provider, and it does not need one to be present. The MWORKS installers also copy those bundles into an AI client's folder (`%USERPROFILE%\.config\opencode\skills` for OpenCode), and no DeepSeek Harness provider scans that path on its own — so relying on such a copy would make the skills appear or disappear with an unrelated plugin. Registering our own copies keeps the skills available without that provider; where a nearer scope registers the same name, the registry resolves to that nearer registration and this plugin's copy stays dormant.
 - **Follows the disk, not the activation moment.** The contribution is re-evaluated on every `skills/change`: a bundle that appears is registered, and one that is deleted or uninstalled is released, so an uninstalled product's skills stop loading instead of lingering.
 - **Only MWORKS skills are taken from shared folders.** Every bundle counts inside the installation directories; from a shared client directory such as OpenCode's, only names MWORKS owns (`ty-`, `syslab-`, `ta-`, `modelica-library-workflow`, `sysplorer-mds-docs`) are claimed.
 - **Opt out.** Set `registerSkills: false` on this plugin's row to stop the contribution entirely.
@@ -67,6 +67,7 @@ A profile must mount `@deepseek-ai/dsh-mcp-manager` (the Web and Desktop profile
 
 ## Requirements
 
+- DeepSeek Harness **0.3.0-rc.1 or newer, below 0.5.0** (`engines.dsh`). The plugin is built and tested against 0.3.0-rc.1, and the declared range deliberately also admits the 0.4.x line (0.4.0 included).
 - A local MWORKS installation. The plugin ships **no paths**: at load time it resolves each installation and derives the MCP command, args and working directory from what it found. A product that is not installed contributes no server, and the plugin still loads.
 - The profile must mount `@deepseek-ai/dsh-skill` (every standard profile does) for the skills to reach the agent, and `@deepseek-ai/dsh-mcp-manager` for the MCP servers. Both are part of the Web and Desktop profiles.
 
@@ -115,7 +116,7 @@ node test/class-check.mjs      # every class used is defined, every rule is used
 node test/metadata-check.mjs   # display metadata and artwork limits
 ```
 
-`host-check.mjs` pins the MCP-manager contract (including that Sysplorer starts through the launcher and Syslab runs `nodesktop`), and `render-check.mjs` is the one that matters for UI changes: it walks the real element tree and asserts the contract (only `plugins.detail.section`, null on foreign pages, no fetch before the page opens), so a component that throws — which makes the host blank the section — fails the check instead of shipping.
+`host-check.mjs` pins the MCP-manager contract (including that Sysplorer starts through the launcher and Syslab runs `nodesktop`), the raw JSON Schema of the three tools, and the route registrations (Host admission, method and media-type gates). `render-check.mjs` is the one that matters for UI changes: it walks the real element tree and asserts the contract (only `plugins.detail.section`, null on foreign pages, no fetch before the page opens), so a component that throws — which makes the host blank the section — fails the check instead of shipping.
 
 ## Limits
 
@@ -132,7 +133,7 @@ node test/metadata-check.mjs   # display metadata and artwork limits
 2. Commit, then tag and push:
 
    ```bash
-   git tag -a v1.0.1 -m "dsh-mworks-ai 1.0.1"
+   git tag -a v1.1.5 -m "dsh-mworks-ai 1.1.5"
    git push origin main --tags
    ```
 
